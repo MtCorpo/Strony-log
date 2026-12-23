@@ -1,0 +1,6 @@
+{
+  "name": "MTC Login Hub — Nowe Panele Logowania",
+  "description": "Zestaw 10 nowych, responsywnych stron startowych i paneli logowania dla ekosystemu aplikacji MicroTechCorpo (PL/EN, tryb gościa, eksport gotowego kodu).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
