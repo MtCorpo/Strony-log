@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -10,25 +10,52 @@ import {
   Github,
   Link2,
   Maximize2,
+  MessageSquareCode,
   Minimize2,
+  Plus,
   Search,
-  Smartphone,
+  Sparkles,
+  Trash2,
 } from 'lucide-react';
 import { AppCategory, CATEGORIES, LOGIN_APPS, Lang, LoginAppConfig } from './data/apps';
 import { LoginPanel } from './components/LoginPanel';
-import { CodeExportModal } from './components/CodeExportModal';
-import {
-  GitHubLinksModal,
-  getDirectPanelUrl,
-  sanitizeExternalUrl,
-} from './components/GitHubLinksModal';
+import { ReplaceCodeModal } from './components/ReplaceCodeModal';
+import { AiEditModal } from './components/AiEditModal';
+import { CreatePanelModal } from './components/CreatePanelModal';
+import { ChatGptModal } from './components/ChatGptModal';
+import { GitHubAuthButton } from './components/GitHubAuthButton';
+import { GitHubLinksModal, getDirectPanelUrl } from './components/GitHubLinksModal';
+import { AiStatus } from './types/ai';
+import { GitHubAuthState, GitHubRepoItem } from './types/github';
 import { resolveAssetUrl } from './utils/assetUrl';
+import { RepoConfig, buildGitHubEditUrl, sanitizeExternalUrl } from './utils/githubUrls';
 
 type ViewMode = 'gallery' | 'stage' | 'compare' | 'fullscreen';
 
-const REPO_STORAGE_KEY = 'mtc_login_github_urls_v1';
+const REPO_LEGACY_KEY = 'mtc_login_github_urls_v1';
+const REPO_CONFIG_KEY = 'mtc_login_repo_configs_v2';
+const CUSTOM_PANELS_KEY = 'mtc_login_custom_panels_v1';
+const OVERRIDES_KEY = 'mtc_login_panel_overrides_v1';
+const CODE_OVERRIDES_KEY = 'mtc_login_code_overrides_v1';
 
-function parseRouteFromLocation(): { appId: string; view: ViewMode } | null {
+function loadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key: string, value: unknown) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function parseRouteFromLocation(allApps: LoginAppConfig[]): { appId: string; view: ViewMode } | null {
   if (typeof window === 'undefined') return null;
 
   const params = new URLSearchParams(window.location.search);
@@ -36,7 +63,7 @@ function parseRouteFromLocation(): { appId: string; view: ViewMode } | null {
   const queryView = params.get('view')?.trim().toLowerCase();
 
   if (queryApp) {
-    const match = LOGIN_APPS.find((a) => a.id === queryApp || a.repoSlug === queryApp);
+    const match = allApps.find((a) => a.id === queryApp || a.repoSlug === queryApp);
     if (match) {
       const view: ViewMode =
         queryView === 'stage' || queryView === 'compare' || queryView === 'fullscreen'
@@ -51,7 +78,7 @@ function parseRouteFromLocation(): { appId: string; view: ViewMode } | null {
   const parts = hash.split('/').filter(Boolean);
   const hashApp = parts[0]?.toLowerCase();
   const hashView = parts[1]?.toLowerCase();
-  const match = LOGIN_APPS.find((a) => a.id === hashApp || a.repoSlug === hashApp);
+  const match = allApps.find((a) => a.id === hashApp || a.repoSlug === hashApp);
   if (!match) return null;
   const view: ViewMode =
     hashView === 'fullscreen' || hashView === 'compare' || hashView === 'stage'
@@ -78,33 +105,180 @@ function writeHashRoute(appId: string, view: ViewMode) {
 }
 
 export default function App() {
-  const initialRoute = useMemo(() => parseRouteFromLocation(), []);
   const [lang, setLang] = useState<Lang>('pl');
   const [category, setCategory] = useState<AppCategory>('all');
   const [search, setSearch] = useState('');
-  const [selectedId, setSelectedId] = useState<string>(initialRoute?.appId ?? LOGIN_APPS[0].id);
-  const [viewMode, setViewMode] = useState<ViewMode>(initialRoute?.view ?? 'gallery');
-  const [exportApp, setExportApp] = useState<LoginAppConfig | null>(null);
-  const [showGithubModal, setShowGithubModal] = useState(false);
-  const [copiedDirectId, setCopiedDirectId] = useState<string | null>(null);
-  const [repoUrls, setRepoUrls] = useState<Record<string, string>>(() => {
-    try {
-      const saved = window.localStorage.getItem(REPO_STORAGE_KEY);
-      return saved ? (JSON.parse(saved) as Record<string, string>) : {};
-    } catch {
-      return {};
+
+  const [customPanels, setCustomPanels] = useState<LoginAppConfig[]>(() =>
+    loadJson<LoginAppConfig[]>(CUSTOM_PANELS_KEY, []),
+  );
+  const [overrides, setOverrides] = useState<Record<string, Partial<LoginAppConfig>>>(() =>
+    loadJson<Record<string, Partial<LoginAppConfig>>>(OVERRIDES_KEY, {}),
+  );
+  const [codeOverrides, setCodeOverrides] = useState<Record<string, string>>(() =>
+    loadJson<Record<string, string>>(CODE_OVERRIDES_KEY, {}),
+  );
+  const [repoConfigs, setRepoConfigs] = useState<Record<string, RepoConfig>>(() => {
+    const v2 = loadJson<Record<string, RepoConfig>>(REPO_CONFIG_KEY, {});
+    if (Object.keys(v2).length > 0) return v2;
+    const legacy = loadJson<Record<string, string>>(REPO_LEGACY_KEY, {});
+    const migrated: Record<string, RepoConfig> = {};
+    for (const [id, url] of Object.entries(legacy)) {
+      if (url) {
+        migrated[id] = { url, branch: 'main', filePath: 'src/pages/LoginPage.tsx' };
+      }
     }
+    return migrated;
   });
 
-  // Sync URL hash so every panel has a permanent, GitHub-safe direct link
+  const allApps = useMemo<LoginAppConfig[]>(() => {
+    const mergedBuiltIns = LOGIN_APPS.map((base) =>
+      overrides[base.id] ? { ...base, ...overrides[base.id] } : base,
+    );
+    const mergedCustom = customPanels.map((base, idx) => {
+      const withOrder = { ...base, order: LOGIN_APPS.length + idx + 1 };
+      return overrides[base.id] ? { ...withOrder, ...overrides[base.id] } : withOrder;
+    });
+    return [...mergedBuiltIns, ...mergedCustom];
+  }, [customPanels, overrides]);
+
+  const initialRoute = useMemo(() => parseRouteFromLocation(allApps), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [selectedId, setSelectedId] = useState<string>(initialRoute?.appId ?? LOGIN_APPS[0].id);
+  const [viewMode, setViewMode] = useState<ViewMode>(initialRoute?.view ?? 'gallery');
+
+  const [replaceCodeAppId, setReplaceCodeAppId] = useState<string | null>(null);
+  const [aiEditAppId, setAiEditAppId] = useState<string | null>(null);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showGithubModal, setShowGithubModal] = useState(false);
+  const [showChatGptModal, setShowChatGptModal] = useState(false);
+  const [copiedDirectId, setCopiedDirectId] = useState<string | null>(null);
+
+  const [githubAuth, setGithubAuth] = useState<GitHubAuthState>({
+    loading: true,
+    configured: false,
+    connected: false,
+    user: null,
+  });
+  const [githubRepos, setGithubRepos] = useState<GitHubRepoItem[]>([]);
+  const [reposLoading, setReposLoading] = useState(false);
+
+  const [aiStatus, setAiStatus] = useState<AiStatus>({
+    loading: true,
+    geminiConfigured: true,
+    openaiConfigured: false,
+    openaiModel: 'gpt-4o-mini',
+  });
+
+  const fetchGithubRepos = useCallback(async () => {
+    setReposLoading(true);
+    try {
+      const res = await fetch('/api/github/repos', { credentials: 'include' });
+      if (!res.ok) {
+        setGithubRepos([]);
+        return;
+      }
+      const data = (await res.json()) as { repos?: GitHubRepoItem[] };
+      setGithubRepos(Array.isArray(data.repos) ? data.repos : []);
+    } catch {
+      setGithubRepos([]);
+    } finally {
+      setReposLoading(false);
+    }
+  }, []);
+
+  const refreshGithubAuth = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status', { credentials: 'include' });
+      if (!res.ok) {
+        setGithubAuth({ loading: false, configured: false, connected: false, user: null });
+        setGithubRepos([]);
+        return;
+      }
+      const data = (await res.json()) as {
+        configured?: boolean;
+        connected?: boolean;
+        user?: GitHubAuthState['user'];
+      };
+      const connected = Boolean(data.connected && data.user);
+      setGithubAuth({
+        loading: false,
+        configured: Boolean(data.configured),
+        connected,
+        user: connected ? (data.user ?? null) : null,
+      });
+      if (connected) {
+        void fetchGithubRepos();
+      } else {
+        setGithubRepos([]);
+      }
+    } catch {
+      setGithubAuth({ loading: false, configured: false, connected: false, user: null });
+      setGithubRepos([]);
+    }
+  }, [fetchGithubRepos]);
+
+  const handleLogoutGithub = useCallback(async () => {
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+      });
+    } catch {
+      // Ignore network errors while clearing local state
+    }
+    setGithubAuth((prev) => ({ ...prev, loading: false, connected: false, user: null }));
+    setGithubRepos([]);
+  }, []);
+
+  useEffect(() => {
+    void refreshGithubAuth();
+  }, [refreshGithubAuth]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/ai/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: Partial<AiStatus> | null) => {
+        if (!active || !data) return;
+        setAiStatus({
+          loading: false,
+          geminiConfigured: Boolean(data.geminiConfigured),
+          openaiConfigured: Boolean(data.openaiConfigured),
+          openaiModel: typeof data.openaiModel === 'string' ? data.openaiModel : 'gpt-4o-mini',
+        });
+      })
+      .catch(() => {
+        if (!active) return;
+        setAiStatus((prev) => ({ ...prev, loading: false }));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveJson(CUSTOM_PANELS_KEY, customPanels);
+  }, [customPanels]);
+
+  useEffect(() => {
+    saveJson(OVERRIDES_KEY, overrides);
+  }, [overrides]);
+
+  useEffect(() => {
+    saveJson(CODE_OVERRIDES_KEY, codeOverrides);
+  }, [codeOverrides]);
+
+  useEffect(() => {
+    saveJson(REPO_CONFIG_KEY, repoConfigs);
+  }, [repoConfigs]);
+
   useEffect(() => {
     writeHashRoute(selectedId, viewMode);
   }, [selectedId, viewMode]);
 
-  // Listen to browser hash navigation (when clicking links or using Back/Forward)
   useEffect(() => {
     const onHashChange = () => {
-      const route = parseRouteFromLocation();
+      const route = parseRouteFromLocation(allApps);
       if (route) {
         setSelectedId(route.appId);
         setViewMode(route.view);
@@ -114,18 +288,60 @@ export default function App() {
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+  }, [allApps]);
 
-  const handleSaveRepoUrl = (appId: string, url: string) => {
-    setRepoUrls((prev) => {
-      const next = { ...prev, [appId]: url };
-      try {
-        window.localStorage.setItem(REPO_STORAGE_KEY, JSON.stringify(next));
-      } catch {
-        // Ignore storage quota errors
+  const getRepoConfig = (app: LoginAppConfig): RepoConfig =>
+    repoConfigs[app.id] ?? { url: '', branch: 'main', filePath: app.targetFileHint };
+
+  const handleSaveRepoConfig = (appId: string, config: RepoConfig) => {
+    setRepoConfigs((prev) => ({ ...prev, [appId]: config }));
+  };
+
+  const handleApplyAiPatch = (appId: string, patch: Partial<LoginAppConfig>) => {
+    setOverrides((prev) => ({
+      ...prev,
+      [appId]: { ...(prev[appId] ?? {}), ...patch },
+    }));
+  };
+
+  const handleResetOverride = (appId: string) => {
+    setOverrides((prev) => {
+      const next = { ...prev };
+      delete next[appId];
+      return next;
+    });
+  };
+
+  const handleSaveCustomCode = (appId: string, code: string | null) => {
+    setCodeOverrides((prev) => {
+      const next = { ...prev };
+      if (code === null) {
+        delete next[appId];
+      } else {
+        next[appId] = code;
       }
       return next;
     });
+  };
+
+  const handleCreatePanel = (panel: LoginAppConfig, repoUrl: string) => {
+    setCustomPanels((prev) => [...prev, panel]);
+    if (repoUrl) {
+      setRepoConfigs((prev) => ({
+        ...prev,
+        [panel.id]: { url: repoUrl, branch: 'main', filePath: panel.targetFileHint },
+      }));
+    }
+    setSelectedId(panel.id);
+    setViewMode('stage');
+  };
+
+  const handleDeleteCustomPanel = (appId: string) => {
+    setCustomPanels((prev) => prev.filter((p) => p.id !== appId));
+    handleResetOverride(appId);
+    handleSaveCustomCode(appId, null);
+    setSelectedId(LOGIN_APPS[0].id);
+    setViewMode('gallery');
   };
 
   const handleCopyDirectLink = async (appId: string, view: 'fullscreen' | 'stage' = 'fullscreen') => {
@@ -145,20 +361,32 @@ export default function App() {
   };
 
   const selectedApp = useMemo(
-    () => LOGIN_APPS.find((a) => a.id === selectedId) ?? LOGIN_APPS[0],
-    [selectedId],
+    () => allApps.find((a) => a.id === selectedId) ?? allApps[0],
+    [allApps, selectedId],
   );
 
   const selectedIndex = useMemo(
-    () => LOGIN_APPS.findIndex((a) => a.id === selectedApp.id),
-    [selectedApp.id],
+    () => allApps.findIndex((a) => a.id === selectedApp.id),
+    [allApps, selectedApp.id],
   );
 
-  const selectedRepoUrl = sanitizeExternalUrl(repoUrls[selectedApp.id] ?? '');
+  const replaceCodeApp = useMemo(
+    () => allApps.find((a) => a.id === replaceCodeAppId) ?? null,
+    [allApps, replaceCodeAppId],
+  );
+
+  const aiEditApp = useMemo(
+    () => allApps.find((a) => a.id === aiEditAppId) ?? null,
+    [allApps, aiEditAppId],
+  );
+
+  const selectedRepoConfig = getRepoConfig(selectedApp);
+  const selectedRepoUrl = sanitizeExternalUrl(selectedRepoConfig.url);
+  const selectedEditUrl = buildGitHubEditUrl(selectedRepoConfig);
 
   const filteredApps = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return LOGIN_APPS.filter((app) => {
+    return allApps.filter((app) => {
       const catMatch = category === 'all' || app.category === category;
       if (!catMatch) return false;
       if (!q) return true;
@@ -170,7 +398,7 @@ export default function App() {
         app.repoSlug.toLowerCase().includes(q)
       );
     });
-  }, [category, search]);
+  }, [allApps, category, search]);
 
   const openAppStage = (id: string, mode: ViewMode = 'stage') => {
     setSelectedId(id);
@@ -179,11 +407,11 @@ export default function App() {
   };
 
   const stepApp = (delta: number) => {
-    const nextIdx = (selectedIndex + delta + LOGIN_APPS.length) % LOGIN_APPS.length;
-    setSelectedId(LOGIN_APPS[nextIdx].id);
+    const nextIdx = (selectedIndex + delta + allApps.length) % allApps.length;
+    setSelectedId(allApps[nextIdx].id);
   };
 
-  // Fullscreen pure start page view (exact standalone preview for the selected app)
+  // Fullscreen pure start page view
   if (viewMode === 'fullscreen') {
     const isLight = selectedApp.theme === 'light';
     return (
@@ -200,8 +428,7 @@ export default function App() {
           style={{ opacity: isLight ? 0.5 : 0.42 }}
         />
 
-        {/* Minimal floating exit control */}
-        <div className="fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-white/15 bg-black/75 p-1.5 text-white shadow-2xl backdrop-blur-xl">
+        <div className="fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1.5 rounded-xl border border-white/15 bg-black/80 p-1.5 text-white shadow-2xl backdrop-blur-xl">
           <button
             type="button"
             onClick={() => stepApp(-1)}
@@ -211,7 +438,7 @@ export default function App() {
             <ChevronLeft className="h-4 w-4" aria-hidden="true" />
           </button>
           <span className="px-2 text-xs font-semibold whitespace-nowrap">
-            {String(selectedApp.order).padStart(2, '0')} / {LOGIN_APPS.length} ·{' '}
+            {String(selectedApp.order).padStart(2, '0')} / {allApps.length} ·{' '}
             {selectedApp.shortName}
           </span>
           <button
@@ -225,15 +452,19 @@ export default function App() {
           <div className="mx-1 h-4 w-px bg-white/15" />
           <button
             type="button"
-            onClick={() => handleCopyDirectLink(selectedApp.id, 'fullscreen')}
-            className="flex h-8 items-center gap-1 rounded-lg bg-white/10 px-2.5 text-xs font-medium text-white transition-colors hover:bg-white/20 whitespace-nowrap shrink-0"
+            onClick={() => setAiEditAppId(selectedApp.id)}
+            className="flex h-8 items-center gap-1 rounded-lg bg-amber-500/20 px-2.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/30 whitespace-nowrap shrink-0"
           >
-            {copiedDirectId === selectedApp.id ? (
-              <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-            ) : (
-              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>{lang === 'pl' ? 'Link' : 'Link'}</span>
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>AI</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setReplaceCodeAppId(selectedApp.id)}
+            className="flex h-8 items-center gap-1 rounded-lg bg-sky-500/20 px-2.5 text-xs font-medium text-sky-200 transition-colors hover:bg-sky-500/30 whitespace-nowrap shrink-0"
+          >
+            <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{lang === 'pl' ? 'Kod' : 'Code'}</span>
           </button>
           <button
             type="button"
@@ -245,9 +476,38 @@ export default function App() {
           </button>
         </div>
 
-        <div className="relative z-10 w-full max-w-[440px] pb-14">
+        <div className="relative z-10 w-full max-w-[440px] pb-16">
           <LoginPanel app={selectedApp} lang={lang} onLangChange={setLang} variant="stage" />
         </div>
+
+        {replaceCodeApp && (
+          <ReplaceCodeModal
+            app={replaceCodeApp}
+            lang={lang}
+            repoConfig={getRepoConfig(replaceCodeApp)}
+            savedCustomCode={codeOverrides[replaceCodeApp.id]}
+            githubAuth={githubAuth}
+            githubRepos={githubRepos}
+            reposLoading={reposLoading}
+            onRefreshGithubAuth={() => void refreshGithubAuth()}
+            onLogoutGithub={handleLogoutGithub}
+            onRefreshRepos={fetchGithubRepos}
+            onSaveRepoConfig={(cfg) => handleSaveRepoConfig(replaceCodeApp.id, cfg)}
+            onSaveCustomCode={(code) => handleSaveCustomCode(replaceCodeApp.id, code)}
+            onClose={() => setReplaceCodeAppId(null)}
+          />
+        )}
+        {aiEditApp && (
+          <AiEditModal
+            app={aiEditApp}
+            lang={lang}
+            hasOverride={Boolean(overrides[aiEditApp.id])}
+            aiStatus={aiStatus}
+            onApplyPatch={(patch) => handleApplyAiPatch(aiEditApp.id, patch)}
+            onResetOverride={() => handleResetOverride(aiEditApp.id)}
+            onClose={() => setAiEditAppId(null)}
+          />
+        )}
       </div>
     );
   }
@@ -280,7 +540,11 @@ export default function App() {
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                {cat.label[lang]}
+                {cat.id === 'all'
+                  ? lang === 'pl'
+                    ? `Wszystkie (${allApps.length})`
+                    : `All (${allApps.length})`
+                  : cat.label[lang]}
               </button>
             ))}
           </nav>
@@ -288,13 +552,15 @@ export default function App() {
           <div className="flex items-center shrink-0">
             <button
               type="button"
-              onClick={() => setViewMode(viewMode === 'gallery' ? 'stage' : 'gallery')}
+              onClick={() =>
+                viewMode === 'gallery' ? setShowCreateModal(true) : setViewMode('gallery')
+              }
               className="flex h-10 items-center gap-2 rounded-lg bg-slate-100 px-4 text-xs font-semibold text-slate-950 transition-colors hover:bg-white whitespace-nowrap shrink-0"
             >
               {viewMode === 'gallery' ? (
                 <>
-                  <Smartphone className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{lang === 'pl' ? 'Otwórz podgląd' : 'Open preview'}</span>
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{lang === 'pl' ? 'Nowy panel' : 'New panel'}</span>
                 </>
               ) : (
                 <>
@@ -307,25 +573,30 @@ export default function App() {
         </div>
       </header>
 
-      {/* Gallery View: All 10 redesigned start pages / login panels */}
+      {/* Gallery View */}
       {viewMode === 'gallery' && (
         <main className="mx-auto max-w-[1440px] px-5 py-10 sm:px-8">
-          {/* Intro section */}
           <div className="flex flex-col justify-between gap-6 border-b border-white/8 pb-8 lg:flex-row lg:items-end">
             <div className="max-w-2xl">
               <h1 className="font-[var(--font-display)] text-3xl font-bold tracking-tight text-white sm:text-4xl">
                 {lang === 'pl'
-                  ? 'Nowe panele logowania dla 10 aplikacji'
-                  : 'New login panels for all 10 apps'}
+                  ? `Nowe panele logowania (${allApps.length})`
+                  : `New login panels (${allApps.length})`}
               </h1>
               <p className="mt-2.5 text-sm leading-relaxed text-slate-400 sm:text-base">
                 {lang === 'pl'
-                  ? 'Ścieżki JPG i routing hash są dostosowane pod GitHub Pages (base: "./") bez zmian układu folderów. Połącz adresy repozytoriów GitHub, aby mieć bezpośrednie linki do każdego panelu.'
-                  : 'JPG paths and hash routes are configured for GitHub Pages (base: "./") with zero folder changes. Link your GitHub repos for one-click access to each panel.'}
+                  ? 'Zaloguj się przez GitHub, wybierz repozytorium z listy i podmień kod jednym kliknięciem — albo edytuj dowolny panel z pomocą Gemini lub ChatGPT.'
+                  : 'Sign in with GitHub to auto-list repositories and replace code directly, or refine any panel using Gemini or ChatGPT.'}
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <GitHubAuthButton
+                auth={githubAuth}
+                lang={lang}
+                onAuthChange={() => void refreshGithubAuth()}
+                onLogout={handleLogoutGithub}
+              />
               <button
                 type="button"
                 onClick={() => setShowGithubModal(true)}
@@ -333,6 +604,14 @@ export default function App() {
               >
                 <Github className="h-4 w-4" aria-hidden="true" />
                 <span>{lang === 'pl' ? 'Linki GitHub' : 'GitHub links'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowChatGptModal(true)}
+                className="flex h-10 items-center gap-2 rounded-lg border border-emerald-400/30 bg-emerald-500/12 px-3.5 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/20 whitespace-nowrap shrink-0"
+              >
+                <MessageSquareCode className="h-4 w-4" aria-hidden="true" />
+                <span>ChatGPT</span>
               </button>
               <div className="relative">
                 <Search
@@ -344,7 +623,7 @@ export default function App() {
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={lang === 'pl' ? 'Szukaj aplikacji...' : 'Search apps...'}
-                  className="h-10 w-52 rounded-lg border border-white/12 bg-[#111820] pl-9 pr-3 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  className="h-10 w-48 rounded-lg border border-white/12 bg-[#111820] pl-9 pr-3 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                 />
               </div>
               <button
@@ -357,7 +636,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* Filter row for mobile & complete 5-category access */}
+          {/* Filter row */}
           <div className="mt-6 flex flex-wrap items-center gap-1.5 rounded-xl bg-[#10161d] p-1 w-fit max-w-full">
             {CATEGORIES.map((cat) => (
               <button
@@ -370,12 +649,16 @@ export default function App() {
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                {cat.label[lang]}
+                {cat.id === 'all'
+                  ? lang === 'pl'
+                    ? `Wszystkie (${allApps.length})`
+                    : `All (${allApps.length})`
+                  : cat.label[lang]}
               </button>
             ))}
           </div>
 
-          {/* 10-App Gallery Grid */}
+          {/* Grid of all panels + "Nowy panel" tile at end */}
           {filteredApps.length === 0 ? (
             <div className="mt-16 rounded-2xl border border-white/8 bg-[#0e141b] p-10 text-center">
               <p className="text-sm text-slate-300">
@@ -397,113 +680,211 @@ export default function App() {
           ) : (
             <div className="mt-8 grid grid-cols-1 gap-x-5 gap-y-9 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
               {filteredApps.map((app) => {
-                const appRepoUrl = sanitizeExternalUrl(repoUrls[app.id] ?? '');
+                const isEdited = Boolean(overrides[app.id]);
+                const hasCustomCode = Boolean(codeOverrides[app.id]);
+                const cfg = getRepoConfig(app);
+                const appEditUrl = buildGitHubEditUrl(cfg);
+                const showLiveMiniCard = Boolean(app.isCustom || isEdited);
+
                 return (
                   <article key={app.id} className="group flex flex-col">
-                    {/* Clickable 9:16 crisp artwork preview */}
+                    {/* Clickable 9:16 preview */}
                     <button
                       type="button"
                       onClick={() => openAppStage(app.id, 'stage')}
-                      className="relative aspect-[9/16] w-full overflow-hidden rounded-2xl bg-[#101720] text-left transition-transform duration-200 hover:-translate-y-1 focus-visible:ring-2 focus-visible:ring-sky-400"
+                      className="relative aspect-[9/16] w-full overflow-hidden rounded-2xl text-left transition-transform duration-200 hover:-translate-y-1 focus-visible:ring-2 focus-visible:ring-sky-400"
                       style={{
+                        backgroundColor: app.canvasBg,
                         boxShadow: '0 20px 45px -20px rgba(0,0,0,0.85)',
                       }}
                     >
-                      <img
-                        src={resolveAssetUrl(app.image)}
-                        alt={`${app.name} — ${app.tagline[lang]}`}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.03]"
-                      />
+                      {showLiveMiniCard ? (
+                        <div className="relative flex h-full w-full flex-col justify-between p-4">
+                          <img
+                            src={resolveAssetUrl(app.image)}
+                            alt=""
+                            aria-hidden="true"
+                            referrerPolicy="no-referrer"
+                            className="pointer-events-none absolute inset-0 h-full w-full scale-105 object-cover blur-[8px]"
+                            style={{ opacity: app.theme === 'light' ? 0.5 : 0.45 }}
+                          />
+                          <div className="relative z-10 flex flex-1 flex-col items-center justify-center text-center">
+                            <div
+                              className="mb-2.5 flex h-12 w-12 items-center justify-center rounded-2xl text-sm font-bold shadow-lg"
+                              style={{ backgroundColor: app.accentColor, color: app.accentText }}
+                            >
+                              {app.name.trim().slice(0, 2).toUpperCase()}
+                            </div>
+                            <div
+                              className={`font-[var(--font-display)] text-base font-bold ${
+                                app.theme === 'light' ? 'text-slate-900' : 'text-white'
+                              }`}
+                            >
+                              {app.name}
+                            </div>
+                            <div
+                              className={`mt-1 text-[10px] tracking-wider ${
+                                app.theme === 'light' ? 'text-slate-700' : 'text-slate-300'
+                              }`}
+                            >
+                              {app.tagline[lang]}
+                            </div>
+                          </div>
+                          <div
+                            className="relative z-10 rounded-xl p-3 backdrop-blur-md"
+                            style={{
+                              backgroundColor: app.cardBg,
+                              border: `1px solid ${app.cardBorder}`,
+                            }}
+                          >
+                            <div
+                              className={`text-xs font-bold ${
+                                app.theme === 'light' ? 'text-slate-900' : 'text-white'
+                              }`}
+                            >
+                              {app.heading[lang]}
+                            </div>
+                            <div
+                              className="mt-2 h-7 w-full rounded-lg flex items-center justify-center text-[10px] font-bold"
+                              style={{ backgroundColor: app.accentColor, color: app.accentText }}
+                            >
+                              {app.ctaLabel[lang]}
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        <img
+                          src={resolveAssetUrl(app.image)}
+                          alt={`${app.name} — ${app.tagline[lang]}`}
+                          referrerPolicy="no-referrer"
+                          className="h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      )}
+
                       <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-0 transition-opacity duration-200 group-hover:opacity-100" />
                       <span className="pointer-events-none absolute bottom-3 left-3 right-3 rounded-lg bg-black/75 px-3 py-2 text-center text-xs font-semibold text-white opacity-0 backdrop-blur-md transition-opacity duration-200 group-hover:opacity-100">
                         {lang === 'pl' ? 'Uruchom panel na żywo' : 'Launch live panel'}
                       </span>
                     </button>
 
-                    {/* Clean unboxed metadata (zero pill clutter) */}
+                    {/* Clean metadata */}
                     <div className="mt-3 flex flex-col flex-1">
                       <div className="flex items-center gap-1.5 text-[11px] text-slate-400 tabular-nums">
                         <span>{String(app.order).padStart(2, '0')}</span>
                         <span aria-hidden="true">·</span>
                         <span className="truncate">{app.categoryLabel[lang]}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {app.theme === 'light'
-                            ? lang === 'pl'
-                              ? 'Jasny'
-                              : 'Light'
-                            : lang === 'pl'
-                              ? 'Ciemny'
-                              : 'Dark'}
-                        </span>
+                        {(isEdited || hasCustomCode || app.isCustom) && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-sky-400">
+                              {app.isCustom
+                                ? lang === 'pl'
+                                  ? 'Nowy'
+                                  : 'Custom'
+                                : hasCustomCode
+                                  ? lang === 'pl'
+                                    ? 'Kod'
+                                    : 'Code'
+                                  : 'AI'}
+                            </span>
+                          </>
+                        )}
                       </div>
 
                       <h2 className="mt-1 font-[var(--font-display)] text-base font-bold text-white truncate">
                         {app.name}
                       </h2>
 
-                      <div className="mt-3 flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openAppStage(app.id, 'stage')}
-                          className="h-9 flex-1 rounded-lg bg-white/8 px-3 text-xs font-semibold text-white transition-colors hover:bg-white/15 whitespace-nowrap"
-                        >
-                          {lang === 'pl' ? 'Podgląd' : 'Preview'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleCopyDirectLink(app.id, 'fullscreen')}
-                          title={
-                            lang === 'pl'
-                              ? 'Kopiuj bezpośredni link do panelu'
-                              : 'Copy direct link to panel'
-                          }
-                          aria-label={`${lang === 'pl' ? 'Link do' : 'Direct link to'} ${app.name}`}
-                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#111820] text-slate-300 transition-colors hover:border-white/25 hover:text-white"
-                        >
-                          {copiedDirectId === app.id ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                          ) : (
-                            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                        {appRepoUrl ? (
-                          <a
-                            href={appRepoUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title={lang === 'pl' ? 'Otwórz repozytorium GitHub' : 'Open GitHub repo'}
-                            aria-label={`${app.name} GitHub`}
-                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#111820] text-sky-400 transition-colors hover:border-sky-400/40 hover:text-sky-300"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                          </a>
-                        ) : (
+                      {/* Required "Podmień kod" tile + "Edycja AI" + quick actions */}
+                      <div className="mt-3 flex flex-col gap-1.5">
+                        <div className="grid grid-cols-2 gap-1.5">
                           <button
                             type="button"
-                            onClick={() => setExportApp(app)}
-                            title={lang === 'pl' ? 'Pobierz gotowy kod' : 'Get standalone code'}
-                            aria-label={`${lang === 'pl' ? 'Kod dla' : 'Code for'} ${app.name}`}
-                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-white/12 bg-[#111820] text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                            onClick={() => setReplaceCodeAppId(app.id)}
+                            className="flex h-9 items-center justify-center gap-1 rounded-lg border border-sky-400/25 bg-sky-500/12 px-2 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/22 whitespace-nowrap"
                           >
-                            <Code2 className="h-4 w-4" aria-hidden="true" />
+                            <Code2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{lang === 'pl' ? 'Podmień kod' : 'Replace code'}</span>
                           </button>
-                        )}
+
+                          <button
+                            type="button"
+                            onClick={() => setAiEditAppId(app.id)}
+                            className="flex h-9 items-center justify-center gap-1 rounded-lg border border-amber-400/25 bg-amber-500/10 px-2 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/20 whitespace-nowrap"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{lang === 'pl' ? 'Edycja AI' : 'AI Edit'}</span>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openAppStage(app.id, 'stage')}
+                            className="h-8 flex-1 rounded-lg bg-white/7 px-3 text-[11px] font-semibold text-slate-200 transition-colors hover:bg-white/14 whitespace-nowrap"
+                          >
+                            {lang === 'pl' ? 'Podgląd' : 'Preview'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyDirectLink(app.id, 'fullscreen')}
+                            title={lang === 'pl' ? 'Kopiuj bezpośredni link' : 'Copy direct link'}
+                            aria-label={`${lang === 'pl' ? 'Link do' : 'Link to'} ${app.name}`}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#111820] text-slate-300 transition-colors hover:border-white/25 hover:text-white"
+                          >
+                            {copiedDirectId === app.id ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+                          {appEditUrl && (
+                            <a
+                              href={appEditUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={lang === 'pl' ? 'Edytuj plik w GitHub' : 'Edit file in GitHub'}
+                              aria-label={`${app.name} GitHub`}
+                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-[#111820] text-sky-400 transition-colors hover:border-sky-400/40"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                            </a>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </article>
                 );
               })}
+
+              {/* Add New Panel Card */}
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="flex aspect-[9/16] min-h-[280px] flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-white/18 bg-[#0d131a] p-6 text-center transition-colors hover:border-sky-400/50 hover:bg-[#101822]"
+              >
+                <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-white/8 text-sky-300">
+                  <Plus className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <div>
+                  <p className="font-[var(--font-display)] text-sm font-bold text-white">
+                    {lang === 'pl' ? 'Utwórz nowy panel' : 'Create new panel'}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {lang === 'pl'
+                      ? 'Ręcznie lub wygeneruj z opisu AI'
+                      : 'Manually or generate with AI'}
+                  </p>
+                </div>
+              </button>
             </div>
           )}
 
-          {/* Simple footer */}
           <footer className="mt-16 flex flex-wrap items-center justify-between gap-4 border-t border-white/8 pt-6 text-xs text-slate-500">
             <span>
               {lang === 'pl'
-                ? '10 nowych stron startowych i paneli logowania · Ścieżki względne zgodne z GitHub Pages'
-                : '10 redesigned start pages & login panels · GitHub Pages relative asset paths'}
+                ? `${allApps.length} paneli logowania · Ścieżki względne zgodne z GitHub Pages`
+                : `${allApps.length} login panels · GitHub Pages relative asset paths`}
             </span>
             <button
               type="button"
@@ -518,12 +899,12 @@ export default function App() {
         </main>
       )}
 
-      {/* Interactive Stage / Side-by-Side Comparison View */}
+      {/* Stage / Side-by-Side Comparison View */}
       {(viewMode === 'stage' || viewMode === 'compare') && (
         <main className="mx-auto max-w-[1440px] px-5 py-6 sm:px-8">
           {/* App Selector Strip */}
           <div className="mb-6 flex items-center gap-2 overflow-x-auto pb-2">
-            {LOGIN_APPS.map((app) => {
+            {allApps.map((app) => {
               const active = app.id === selectedApp.id;
               return (
                 <button
@@ -543,23 +924,29 @@ export default function App() {
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="flex h-10 items-center gap-1.5 rounded-lg border border-dashed border-white/25 px-3 text-xs font-medium text-sky-300 transition-colors hover:border-sky-400 hover:bg-sky-500/10 whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{lang === 'pl' ? 'Nowy panel' : 'New panel'}</span>
+            </button>
           </div>
 
-          {/* Stage Layout */}
           <div
             className={`grid items-start gap-8 ${
               viewMode === 'compare'
                 ? 'grid-cols-1 lg:grid-cols-2'
-                : 'grid-cols-1 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)]'
+                : 'grid-cols-1 lg:grid-cols-[minmax(0,390px)_minmax(0,1fr)]'
             }`}
           >
-            {/* Left Details Column (in stage mode) */}
             {viewMode === 'stage' && (
-              <aside className="flex flex-col gap-6 lg:sticky lg:top-24">
+              <aside className="flex flex-col gap-5 lg:sticky lg:top-24">
                 <div>
                   <div className="flex items-center gap-2 text-xs text-slate-400 tabular-nums">
                     <span>
-                      {String(selectedApp.order).padStart(2, '0')} / {LOGIN_APPS.length}
+                      {String(selectedApp.order).padStart(2, '0')} / {allApps.length}
                     </span>
                     <span aria-hidden="true">·</span>
                     <span>{selectedApp.categoryLabel[lang]}</span>
@@ -567,11 +954,11 @@ export default function App() {
                     <span>
                       {selectedApp.theme === 'light'
                         ? lang === 'pl'
-                          ? 'Jasny motyw'
-                          : 'Light theme'
+                          ? 'Jasny'
+                          : 'Light'
                         : lang === 'pl'
-                          ? 'Ciemny motyw'
-                          : 'Dark theme'}
+                          ? 'Ciemny'
+                          : 'Dark'}
                     </span>
                   </div>
                   <h1 className="mt-2 font-[var(--font-display)] text-3xl font-bold tracking-tight text-white">
@@ -580,47 +967,69 @@ export default function App() {
                   <p className="mt-1 text-xs font-medium tracking-wider text-slate-400">
                     {selectedApp.tagline[lang]}
                   </p>
-                  <p className="mt-4 text-sm leading-relaxed text-slate-300">
+                  <p className="mt-3 text-sm leading-relaxed text-slate-300">
                     {selectedApp.description[lang]}
                   </p>
                 </div>
 
+                {/* Primary Tile Actions: Podmień kod + Edycja AI + ChatGPT */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setReplaceCodeAppId(selectedApp.id)}
+                    className="flex h-12 items-center justify-center gap-2 rounded-xl bg-sky-500 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400"
+                  >
+                    <Code2 className="h-4 w-4" aria-hidden="true" />
+                    <span>{lang === 'pl' ? 'Podmień kod' : 'Replace code'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAiEditAppId(selectedApp.id)}
+                    className="flex h-12 items-center justify-center gap-2 rounded-xl border border-amber-400/35 bg-amber-500/14 text-sm font-semibold text-amber-200 transition-colors hover:bg-amber-500/24"
+                  >
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    <span>{lang === 'pl' ? 'Edycja AI' : 'AI Edit'}</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowChatGptModal(true)}
+                  className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 text-xs font-semibold text-emerald-200 transition-colors hover:bg-emerald-500/18"
+                >
+                  <MessageSquareCode className="h-4 w-4" aria-hidden="true" />
+                  <span>{lang === 'pl' ? 'Zapytaj ChatGPT o ten panel' : 'Ask ChatGPT about this panel'}</span>
+                </button>
+
                 {/* Spec hairline list */}
                 <dl className="divide-y divide-white/8 border-y border-white/8 text-xs">
-                  <div className="flex items-center justify-between gap-4 py-3">
+                  <div className="flex items-center justify-between gap-4 py-2.5">
                     <dt className="text-slate-400">
                       {lang === 'pl' ? 'Docelowy plik' : 'Target file'}
                     </dt>
                     <dd className="font-[var(--font-mono)] text-slate-200">
-                      {selectedApp.targetFileHint}
+                      {selectedRepoConfig.filePath || selectedApp.targetFileHint}
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-4 py-3">
+                  <div className="flex items-center justify-between gap-4 py-2.5">
                     <dt className="text-slate-400">
-                      {lang === 'pl' ? 'Bezpośredni hash' : 'Direct hash'}
+                      {lang === 'pl' ? 'Bezpośredni link' : 'Direct hash'}
                     </dt>
                     <dd className="font-[var(--font-mono)] text-sky-300">
                       #/{selectedApp.id}/fullscreen
                     </dd>
                   </div>
-                  <div className="flex items-center justify-between gap-4 py-3">
+                  <div className="flex items-center justify-between gap-4 py-2.5">
                     <dt className="text-slate-400">
                       {lang === 'pl' ? 'Grafika JPG' : 'JPG asset'}
                     </dt>
-                    <dd className="truncate font-[var(--font-mono)] text-slate-200">
-                      .{selectedApp.image}
+                    <dd className="truncate max-w-[200px] font-[var(--font-mono)] text-slate-200">
+                      {selectedApp.image.startsWith('data:image/')
+                        ? lang === 'pl'
+                          ? 'Wgrany plik'
+                          : 'Uploaded file'
+                        : `.${selectedApp.image}`}
                     </dd>
                   </div>
-                  {selectedApp.version && (
-                    <div className="flex items-center justify-between gap-4 py-3">
-                      <dt className="text-slate-400">
-                        {lang === 'pl' ? 'Oznaczenie' : 'Label'}
-                      </dt>
-                      <dd className="font-[var(--font-mono)] text-slate-200 tabular-nums">
-                        {selectedApp.version}
-                      </dd>
-                    </div>
-                  )}
                 </dl>
 
                 {/* GitHub repo URL connector */}
@@ -640,18 +1049,32 @@ export default function App() {
                     <input
                       id="stage-repo-url"
                       type="url"
-                      value={repoUrls[selectedApp.id] ?? ''}
-                      onChange={(e) => handleSaveRepoUrl(selectedApp.id, e.target.value)}
-                      placeholder="https://github.com/..."
+                      value={selectedRepoConfig.url}
+                      onChange={(e) =>
+                        handleSaveRepoConfig(selectedApp.id, {
+                          ...selectedRepoConfig,
+                          url: e.target.value,
+                        })
+                      }
+                      placeholder="https://github.com/uzytkownik/repo"
                       className="h-10 flex-1 rounded-xl border border-white/12 bg-[#111820] px-3 text-xs text-white placeholder:text-slate-600 focus:border-sky-400 focus:outline-none"
                     />
-                    {selectedRepoUrl && (
+                    {(selectedEditUrl || selectedRepoUrl) && (
                       <a
-                        href={selectedRepoUrl}
+                        href={selectedEditUrl ?? selectedRepoUrl ?? '#'}
                         target="_blank"
                         rel="noopener noreferrer"
-                        aria-label={lang === 'pl' ? 'Otwórz repozytorium' : 'Open repository'}
-                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-white/12 bg-[#111820] text-sky-400 transition-colors hover:border-sky-400/50 hover:text-sky-300"
+                        title={
+                          selectedEditUrl
+                            ? lang === 'pl'
+                              ? 'Otwórz plik w edytorze GitHub'
+                              : 'Open file in GitHub editor'
+                            : lang === 'pl'
+                              ? 'Otwórz repozytorium'
+                              : 'Open repository'
+                        }
+                        aria-label={lang === 'pl' ? 'Otwórz w GitHub' : 'Open in GitHub'}
+                        className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-sky-400/35 bg-sky-500/12 text-sky-300 transition-colors hover:bg-sky-500/22"
                       >
                         <ExternalLink className="h-4 w-4" aria-hidden="true" />
                       </a>
@@ -659,16 +1082,16 @@ export default function App() {
                   </div>
                 </div>
 
-                {/* Primary Actions */}
-                <div className="flex flex-col gap-2.5">
+                {/* Secondary Actions */}
+                <div className="flex flex-col gap-2">
                   <button
                     type="button"
                     onClick={() => handleCopyDirectLink(selectedApp.id, 'fullscreen')}
-                    className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-sky-500 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400"
+                    className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/14 bg-white/6 text-xs font-semibold text-white transition-colors hover:bg-white/12"
                   >
                     {copiedDirectId === selectedApp.id ? (
                       <>
-                        <Check className="h-4 w-4" aria-hidden="true" />
+                        <Check className="h-4 w-4 text-emerald-400" aria-hidden="true" />
                         <span>
                           {lang === 'pl'
                             ? 'Skopiowano bezpośredni link'
@@ -687,20 +1110,7 @@ export default function App() {
                     )}
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setExportApp(selectedApp)}
-                    className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-white/14 bg-white/6 text-xs font-semibold text-white transition-colors hover:bg-white/12"
-                  >
-                    <Code2 className="h-4 w-4" aria-hidden="true" />
-                    <span>
-                      {lang === 'pl'
-                        ? 'Kopiuj gotowy kod (.tsx / .json)'
-                        : 'Copy standalone code (.tsx / .json)'}
-                    </span>
-                  </button>
-
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
                       onClick={() => setViewMode('compare')}
@@ -718,10 +1128,21 @@ export default function App() {
                       <span>{lang === 'pl' ? 'Pełny ekran' : 'Fullscreen'}</span>
                     </button>
                   </div>
+
+                  {selectedApp.isCustom && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCustomPanel(selectedApp.id)}
+                      className="flex h-9 items-center justify-center gap-1.5 rounded-xl border border-red-400/25 bg-red-500/10 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{lang === 'pl' ? 'Usuń własny panel' : 'Delete custom panel'}</span>
+                    </button>
+                  )}
                 </div>
 
-                {/* Prev / Next navigation */}
-                <div className="flex items-center justify-between gap-3 pt-2">
+                {/* Prev / Next */}
+                <div className="flex items-center justify-between gap-3 pt-1">
                   <button
                     type="button"
                     onClick={() => stepApp(-1)}
@@ -742,7 +1163,6 @@ export default function App() {
               </aside>
             )}
 
-            {/* Right Interactive Preview Stage (or Compare Columns) */}
             {viewMode === 'stage' ? (
               <section
                 className="relative flex min-h-[820px] items-center justify-center overflow-hidden rounded-3xl border border-white/8 p-5 sm:p-8"
@@ -795,13 +1215,22 @@ export default function App() {
                     <span className="font-semibold text-white">
                       {lang === 'pl' ? 'Nowy panel interaktywny' : 'Live interactive panel'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setExportApp(selectedApp)}
-                      className="text-sky-400 hover:underline"
-                    >
-                      {lang === 'pl' ? 'Kopiuj kod' : 'Copy code'}
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setAiEditAppId(selectedApp.id)}
+                        className="text-amber-300 hover:underline"
+                      >
+                        {lang === 'pl' ? 'Edycja AI' : 'AI Edit'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReplaceCodeAppId(selectedApp.id)}
+                        className="text-sky-400 hover:underline"
+                      >
+                        {lang === 'pl' ? 'Podmień kod' : 'Replace code'}
+                      </button>
+                    </div>
                   </div>
                   <LoginPanel
                     app={selectedApp}
@@ -816,19 +1245,73 @@ export default function App() {
         </main>
       )}
 
-      {/* Standalone Code Export Modal */}
-      {exportApp && (
-        <CodeExportModal app={exportApp} lang={lang} onClose={() => setExportApp(null)} />
+      {/* Modals */}
+      {replaceCodeApp && (
+        <ReplaceCodeModal
+          app={replaceCodeApp}
+          lang={lang}
+          repoConfig={getRepoConfig(replaceCodeApp)}
+          savedCustomCode={codeOverrides[replaceCodeApp.id]}
+          githubAuth={githubAuth}
+          githubRepos={githubRepos}
+          reposLoading={reposLoading}
+          onRefreshGithubAuth={() => void refreshGithubAuth()}
+          onLogoutGithub={handleLogoutGithub}
+          onRefreshRepos={fetchGithubRepos}
+          onSaveRepoConfig={(cfg) => handleSaveRepoConfig(replaceCodeApp.id, cfg)}
+          onSaveCustomCode={(code) => handleSaveCustomCode(replaceCodeApp.id, code)}
+          onClose={() => setReplaceCodeAppId(null)}
+        />
       )}
 
-      {/* GitHub Direct Links & Repo Manager Modal */}
+      {aiEditApp && (
+        <AiEditModal
+          app={aiEditApp}
+          lang={lang}
+          hasOverride={Boolean(overrides[aiEditApp.id])}
+          aiStatus={aiStatus}
+          onApplyPatch={(patch) => handleApplyAiPatch(aiEditApp.id, patch)}
+          onResetOverride={() => handleResetOverride(aiEditApp.id)}
+          onClose={() => setAiEditAppId(null)}
+        />
+      )}
+
+      {showCreateModal && (
+        <CreatePanelModal
+          lang={lang}
+          nextOrder={allApps.length + 1}
+          existingIds={allApps.map((a) => a.id)}
+          aiStatus={aiStatus}
+          onCreate={handleCreatePanel}
+          onClose={() => setShowCreateModal(false)}
+        />
+      )}
+
       {showGithubModal && (
         <GitHubLinksModal
+          apps={allApps}
           lang={lang}
-          repoUrls={repoUrls}
-          onSaveRepoUrl={handleSaveRepoUrl}
+          repoConfigs={repoConfigs}
+          githubAuth={githubAuth}
+          githubRepos={githubRepos}
+          onRefreshGithubAuth={() => void refreshGithubAuth()}
+          onLogoutGithub={handleLogoutGithub}
+          onSaveRepoConfig={handleSaveRepoConfig}
           onOpenPanel={(id) => openAppStage(id, 'fullscreen')}
+          onOpenReplaceCode={(app) => setReplaceCodeAppId(app.id)}
+          onOpenAiEdit={(app) => setAiEditAppId(app.id)}
           onClose={() => setShowGithubModal(false)}
+        />
+      )}
+
+      {showChatGptModal && (
+        <ChatGptModal
+          apps={allApps}
+          initialAppId={selectedApp.id}
+          lang={lang}
+          repoConfigs={repoConfigs}
+          aiStatus={aiStatus}
+          onClose={() => setShowChatGptModal(false)}
         />
       )}
     </div>

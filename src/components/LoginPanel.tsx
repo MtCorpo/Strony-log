@@ -378,18 +378,29 @@ export const LoginPanel: React.FC<LoginPanelProps> = ({
 
       {/* Razor-sharp original Hero Artwork (exact brand emblem, wordmark & surrounding scenery) */}
       <div className="relative z-10 w-full shrink-0 select-none">
-        {heroImgFailed ? (
+        {heroImgFailed || app.useCleanBackdrop ? (
           <div
-            className={`flex flex-col items-center justify-center px-6 py-10 text-center ${
+            className={`flex flex-col items-center justify-center px-6 pb-8 pt-10 text-center ${
               isLight ? 'text-slate-900' : 'text-white'
             }`}
           >
+            <div
+              className="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl text-xl font-bold shadow-lg"
+              style={{
+                background: ctaBackground,
+                color: app.accentText,
+              }}
+            >
+              {app.name.trim().slice(0, 2).toUpperCase()}
+            </div>
             <h1 className="font-[var(--font-display)] text-2xl font-bold tracking-tight">
               {app.name}
             </h1>
-            <p className="mt-1 text-xs tracking-wider opacity-75">{app.tagline[lang]}</p>
+            <p className="mt-1 text-xs font-medium tracking-wider opacity-80">
+              {app.tagline[lang]}
+            </p>
             {app.poweredBy && (
-              <p className="mt-2 text-[10px] tracking-wide opacity-60">{app.poweredBy}</p>
+              <p className="mt-2 text-[10px] tracking-wide opacity-65">{app.poweredBy}</p>
             )}
           </div>
         ) : (

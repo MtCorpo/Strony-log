@@ -49,6 +49,8 @@ export interface LoginAppConfig {
   targetFileHint: string;
   repoSlug: string;
   description: Record<Lang, string>;
+  isCustom?: boolean;
+  useCleanBackdrop?: boolean;
 }
 
 export const LOGIN_APPS: LoginAppConfig[] = [
